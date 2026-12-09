@@ -1,6 +1,6 @@
 # Gym Progress Tracker – Projektregeln
 
-Spezifikation: SPEC.md (Quelle der Wahrheit). Aktuelle Phase: Lauf-Funktion Phase 1 (Brief in private/; Garmin = Phase 2, Coach = Phase 3, nicht bauen).
+Spezifikation: SPEC.md (Quelle der Wahrheit). Aktuelle Phase: Lauf-Funktion Phase 2 Garmin-Import (Brief + Plan in private/; Coach = Phase 3, nicht bauen).
 
 ## Stack
 Reines HTML/CSS/Vanilla-JS (ES-Module), kein Build-Schritt, kein Framework, kein Backend.
@@ -14,7 +14,9 @@ IndexedDB über `js/db.js`, Offline über `sw.js`. Deploy: GitHub Pages (`kupfer
 - `js/stats.js` – pure Funktionen (Epley, Zusammenführung über Gyms, Faktoren, Regionen, 4-Wochen-Trend)
 - `js/chart.js` – SVG-Liniendiagramm ohne Bibliothek; Farben `--s1..--s8` in style.css (feste Reihenfolge, geprüft)
 - `js/run.js` – pure Funktionen Lauf (L30, Soll, Ampel, Entlastung, Morgen-Check); rote Läufe zählen nicht für L30
-- `js/sources.js` – Datenquellen für Läufe (aktuell nur manuell; Garmin später daneben, Abgleich über externalId)
+- `js/sources.js` – Datenquellen für Läufe (manuell, Garmin): Abgleich über externalId, Handeintrag ±10 % am selben Tag wird verknüpft
+- `worker/garmin.js` – Cloudflare Worker (Garmin Personal API → `GET /runs`, `GET /check`), Einrichtung `worker/ANLEITUNG.md`;
+  wird nicht von der App geladen, nicht in `sw.js`. Worker-Tests laufen nur mit `fetch` (Node 18+ oder Browser)
 - `tools/notes.mjs` – Parser für die alte Notiz (§8), `tools/import-notes.mjs` – CLI dazu
 - `private/` – gitignored: Notiz, Zuordnung, erzeugte Import-Datei (persönliche Daten)
 - `data/exercises.json` – reduzierte free-exercise-db (Public Domain)
@@ -43,7 +45,8 @@ IndexedDB über `js/db.js`, Offline über `sw.js`. Deploy: GitHub Pages (`kupfer
 ## Regeln
 - Nur Features der aktuellen Phase bauen, nichts aus späteren Phasen vorziehen.
 - DB-Version 3 (Stores `calibrations`, `runs`), Backup-Format v3 (v1/v2 bleiben importierbar).
-- Keine Garmin-, Worker- oder Claude-API-Keys im Repo oder in der App (nur später im Worker).
+- Keine Garmin-, Worker- oder Claude-API-Keys im Repo oder in der App, nur als Secrets im Worker.
+  Worker-Adresse + App-Token in meta `garmin` (nur auf dem Gerät, nicht im Backup-Export, bleibt beim Import erhalten).
 - Daten auf dem iPhone müssen jedes Update überleben: IndexedDB nur über `onupgradeneeded`
   mit `oldVersion`-Prüfung ändern, nie Stores löschen oder neu anlegen.
 - Bei jeder Änderung an ausgelieferten Dateien `CACHE_VERSION` in `sw.js` erhöhen; neue Dateien in `FILES` eintragen.

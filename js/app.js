@@ -9,7 +9,7 @@ import {
   RUN_DEFAULTS, MODE_TEXT, plan as runPlan, assess as runAssess, history as runHistory, suggestType,
   paceSec, formatPace, formatDuration, formatKm, morningCheckDue, weekKey, dayOf, isComplete, parseDuration,
 } from './run.js';
-import { makeRun } from './sources.js';
+import { makeRun, mergeImported, sinceDate, garminErrorText } from './sources.js';
 import {
   previousSets, compareSets, compareSet, ARROWS, feedbackText, suggestIncrease, ghostText,
   remainingSeconds, formatClock, sessionSummary, workingSets,
@@ -80,6 +80,62 @@ const chip = ([cls, sym, label]) => `<span class="${cls}">${sym} ${label}</span>
 const runLine = (r) => formatKm(r.distanceKm) + ' · ' + formatDuration(r.durationSec) + ' · '
   + formatPace(paceSec(r)) + (isComplete(r) ? ' · Knie ' + r.kneeDuring : '');
 
+// ---------- Garmin-Import über den Worker (worker/garmin.js) ----------
+// Adresse und App-Token liegen nur auf diesem Gerät (meta "garmin"), nie im Backup.
+const garminCfg = () => S.meta.get('garmin') || {};
+const garminReady = () => !!(garminCfg().url && garminCfg().token);
+const GARMIN_EVERY_MS = 15 * 60 * 1000;
+let garminBusy = false;
+
+async function workerGet(path) {
+  const cfg = garminCfg();
+  let res;
+  try {
+    res = await fetch(cfg.url.replace(/\/+$/, '') + path, { headers: { Authorization: 'Bearer ' + cfg.token }, cache: 'no-store' });
+  } catch (e) {
+    throw Object.assign(new Error('network'), { code: 'network' });
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(body.error || 'worker'), { code: body.error || 'worker' });
+  return body;
+}
+
+// manual = über den Knopf: immer abrufen und Ergebnis melden. Sonst höchstens alle 15 Minuten und still ohne Netz.
+async function syncGarmin(manual = false) {
+  if (!garminReady() || garminBusy) return;
+  const cfg = garminCfg();
+  if (!manual && cfg.lastTry && Date.now() - cfg.lastTry < GARMIN_EVERY_MS) return;
+  if (!manual && !navigator.onLine) return;
+  garminBusy = true;
+  try {
+    await setMeta('garmin', { ...garminCfg(), lastTry: Date.now() });
+    const body = await workerGet('/runs?since=' + sinceDate(cfg.lastSync || null, todayISO()));
+    const st = runSettings();
+    const { added, linked } = mergeImported(S.runs, body.runs || [], {
+      makeId: uid,
+      typeFor: (g, all) => suggestType(g.distanceKm, runPlan(all.filter((r) => r.date < g.date), g.date, st, runOpts()).sollLong),
+      sessionFor: (day) => (sortSessions(S.sessions.filter((x) => x.date === day)).pop() || {}).id || null,
+    });
+    const changed = added.concat(linked);
+    if (changed.length) {
+      const ids = new Set(changed.map((r) => r.id));
+      S.runs = S.runs.filter((r) => !ids.has(r.id)).concat(changed);
+      await db.write(changed.map((r) => ({ store: 'runs', put: r })));
+    }
+    await setMeta('garmin', { ...garminCfg(), lastSync: new Date().toISOString(), error: null });
+    if (manual || added.length) {
+      toast(added.length ? added.length + (added.length === 1 ? ' Lauf' : ' Läufe') + ' von Garmin übernommen'
+        : linked.length ? linked.length + ' Lauf mit Garmin verknüpft' : 'Keine neuen Läufe');
+    }
+  } catch (e) {
+    if (e.code !== 'network' || manual) await setMeta('garmin', { ...garminCfg(), error: e.code || 'worker' });
+    if (manual || e.code === 'garmin_key' || e.code === 'app_token') toast(garminErrorText(e.code));
+  } finally {
+    garminBusy = false;
+    if (['home', 'settings', 'sessions'].includes(view.name)) render();
+  }
+}
+
 function todaySession() {
   const today = todayISO();
   const gym = currentGym();
@@ -88,7 +144,7 @@ function todaySession() {
 }
 
 function metaArray() {
-  return [...S.meta].map(([key, value]) => ({ key, value }));
+  return [...S.meta].filter(([key]) => key !== 'garmin').map(([key, value]) => ({ key, value }));
 }
 
 async function setMeta(key, value) {
@@ -214,6 +270,7 @@ async function init() {
     await db.put('exercises', ex);
   }
   render();
+  syncGarmin();
   db.requestPersist().then((p) => { persisted = p; }).catch(() => {});
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
@@ -297,6 +354,21 @@ const VIEWS = {
         <div class="seg">${['besser', 'gleich', 'schlechter'].map((v) =>
           `<button data-a="morning" data-id="${mc.id}" data-v="${v}">${v}</button>`).join('')}</div>
         <button class="ghost small" data-a="morning-skip" data-id="${mc.id}">Überspringen</button></div>`;
+    }
+
+    // Garmin-Läufe ohne Kniewert: zählen erst nach dem Eintragen.
+    const garminOpen = S.runs.filter((r) => r.source === 'garmin' && !isComplete(r)).sort((a, b) => (a.date < b.date ? 1 : -1));
+    if (garminOpen.length) {
+      out += `<h2>${garminOpen.length === 1 ? 'Neuer Lauf' : garminOpen.length + ' neue Läufe'} von Garmin – Knie eintragen</h2><div class="list">`
+        + garminOpen.slice(0, 3).map((r) => `<button class="row" data-a="edit-run" data-id="${r.id}"><div class="main">
+          <div class="title">${h(formatDate(dayOf(r.date)))} · ${h(r.runType)}</div><div class="sub">${h(runLine(r))}</div></div>
+          <span class="badge">${chip(RUN_STATUS.incomplete)}</span></button>`).join('') + '</div>';
+    }
+    if (garminCfg().error === 'garmin_key' || garminCfg().error === 'app_token') {
+      out += `<div class="list" style="margin-top:8px"><button class="row" data-a="garmin"><div class="main">
+        <div class="title amp-r">${garminCfg().error === 'garmin_key' ? 'Garmin-Key erneuern' : 'Garmin: App-Token prüfen'}</div>
+        <div class="sub">Läufe kommen gerade nicht an · Einstellungen öffnen</div></div>
+        <span class="muted">›</span></button></div>`;
     }
 
     if (doneIds.length) {
@@ -722,7 +794,9 @@ const VIEWS = {
       <h2>Bildschirm während Training anlassen</h2><div class="seg">${opt('wakeLock', [true, false], (v) => (v ? 'An' : 'Aus'))}</div>
       <div class="list" style="margin-top:8px"><button class="row" data-a="test-beep"><div class="main"><div class="title">Ton testen</div>
         <div class="sub">So klingt das Pausenende (Lautstärke, Lautlos-Schalter)</div></div></button></div>
-      <h2>Laufen</h2><div class="list">${runSettingRows()}</div>
+      <h2>Laufen</h2><div class="list">${runSettingRows()}
+        <button class="row" data-a="garmin"><div class="main"><div class="title">Garmin-Import</div>
+        <div class="sub">${h(garminStatus())}</div></div><span class="muted">›</span></button></div>
       <h2>Gyms</h2><div class="list">${sortedGyms().map((g) => `
         <button class="row" data-a="edit-gym" data-id="${g.id}"><div class="main title">${h(g.name)}</div>
         ${g.isHome ? '<span class="badge">Home</span>' : ''}</button>`).join('')}
@@ -977,7 +1051,7 @@ function runOverview() {
   }
   out += '<h2>Alle Läufe</h2><div class="list">' + hist.map((x) => `<button class="row" data-a="edit-run" data-id="${x.run.id}">
       <div class="main"><div class="title">${h(formatDate(dayOf(x.run.date)))} · ${h(x.run.runType)}</div>
-      <div class="sub">${h(runLine(x.run))}</div></div><span class="trend">${chip(RUN_STATUS[x.status])}</span></button>`).join('') + '</div>';
+      <div class="sub">${h(runLine(x.run))}${x.run.source === 'garmin' ? ' · Garmin' : ''}</div></div><span class="trend">${chip(RUN_STATUS[x.status])}</span></button>`).join('') + '</div>';
   out += '<button class="primary finish" data-a="new-run">Lauf erfassen</button>';
   return out;
 }
@@ -990,6 +1064,29 @@ const RUN_SETTING_DEFS = {
   hrMax: ['Puls-Obergrenze für lockere Läufe', (v) => (v ? v + ' bpm' : 'aus')],
   goalKm: ['Zieldistanz', (v) => formatKm(v)],
 };
+
+function garminStatus() {
+  const c = garminCfg();
+  if (!garminReady()) return 'Nicht eingerichtet';
+  if (c.error) return garminErrorText(c.error);
+  if (!c.lastSync) return 'Eingerichtet, noch nicht abgerufen';
+  const d = new Date(c.lastSync);
+  return 'Zuletzt abgerufen: ' + formatDate(todayISO(d)) + ', ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function garminSheet(note = '') {
+  const c = garminCfg();
+  openSheet(`<h3>Garmin-Import</h3>
+    <p class="muted small">Läufe kommen über deinen Cloudflare Worker (Anleitung: worker/ANLEITUNG.md im Repo).
+      Adresse und App-Token bleiben nur auf diesem iPhone und kommen nicht ins Backup.</p>
+    <label class="field"><span>Worker-Adresse</span><input id="fGUrl" inputmode="url" autocomplete="off" autocapitalize="off"
+      spellcheck="false" placeholder="https://satz-garmin.….workers.dev" value="${h(c.url || '')}"></label>
+    <label class="field"><span>App-Token</span><input id="fGToken" type="password" autocomplete="off" autocapitalize="off"
+      spellcheck="false" value="${h(c.token || '')}"></label>
+    <p class="small">${h(garminStatus())}</p>${note}
+    <div class="btns"><button data-a="garmin-check">Verbindung prüfen</button><button class="primary" data-a="garmin-save">Speichern + abrufen</button></div>
+    <div class="btns"><button data-a="close">Schließen</button>${c.url ? '<button data-a="garmin-off">Trennen</button>' : ''}</div>`);
+}
 
 function runSettingRows() {
   const st = runSettings();
@@ -1148,7 +1245,9 @@ $('#importFile').addEventListener('change', async (e) => {
   try {
     const data = fromJSON(await file.text());
     if (!confirm(`Backup mit ${data.sessions.length} Trainings und ${data.sets.length} Sätzen laden? Alle aktuellen Daten werden ersetzt.`)) return;
+    const garmin = S.meta.get('garmin');
     await db.replaceAll(data);
+    if (garmin) await db.setMeta('garmin', garmin);
     await init();
     toast('Import fertig');
   } catch (err) {
@@ -1607,6 +1706,39 @@ const A = {
     closeSheet();
     render();
   },
+  garmin: () => garminSheet(),
+  'garmin-save': async () => {
+    const url = $('#fGUrl').value.trim();
+    const token = $('#fGToken').value.trim();
+    if (!/^https:\/\/\S+$/.test(url) || !token) { toast('Adresse (https://…) und Token eintragen'); return; }
+    await setMeta('garmin', { ...garminCfg(), url, token, error: null });
+    closeSheet();
+    await syncGarmin(true);
+  },
+  'garmin-check': async () => {
+    const url = $('#fGUrl').value.trim();
+    const token = $('#fGToken').value.trim();
+    if (!/^https:\/\/\S+$/.test(url) || !token) { toast('Adresse (https://…) und Token eintragen'); return; }
+    await setMeta('garmin', { ...garminCfg(), url, token });
+    try {
+      const b = await workerGet('/check');
+      const r = b.latestRun;
+      await setMeta('garmin', { ...garminCfg(), error: null });
+      garminSheet(`<div class="card"><div class="title amp-g">▲ Verbindung steht</div>
+        <div class="sub">${b.activities} Aktivitäten in 60 Tagen · Typen: ${h(b.types.join(', ') || '–')}</div>
+        <div class="sub">${r ? 'Neuester Lauf: ' + h(formatDate(dayOf(r.date)) + ' · ' + runLine(r)) + (r.avgHr ? ' · Puls ' + r.avgHr : '') : 'Kein Lauf gefunden'}</div>
+        <details><summary class="small muted">Feldnamen von Garmin</summary><pre class="small">${h(Object.keys(b.fields || {}).join('\n'))}</pre></details></div>`);
+    } catch (e) {
+      await setMeta('garmin', { ...garminCfg(), error: e.code || 'worker' });
+      garminSheet(`<div class="card"><div class="title amp-r">▼ ${h(garminErrorText(e.code))}</div></div>`);
+    }
+  },
+  'garmin-off': async () => {
+    if (!confirm('Garmin-Import trennen? Bereits übernommene Läufe bleiben.')) return;
+    await setMeta('garmin', {});
+    closeSheet();
+    render();
+  },
   'export-runs-csv': () => shareFile('satz-laeufe-' + todayISO() + '.csv', runsToCSV(exportData()), 'text/csv'),
 
   'set-step': async (d) => {
@@ -1685,6 +1817,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   if (view.name === 'home') render(); else updateWakeLock();
   tick();
+  syncGarmin();
 });
 
 init().catch((err) => { app.innerHTML = '<div class="empty">Speicher nicht verfügbar: ' + h(err.message) + '</div>'; });

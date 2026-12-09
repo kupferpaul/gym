@@ -16,7 +16,8 @@ import {
   unitForEquipment, formatWeight, formatDate, renumber, todayISO,
 } from '../js/logic.js';
 import { toJSON, fromJSON, toCSV, CSV_HEADER, runsToCSV, RUN_CSV_HEADER } from '../js/backup.js';
-import { makeRun, findByExternalId } from '../js/sources.js';
+import { makeRun, findByExternalId, mergeImported, sinceDate, garminErrorText } from '../js/sources.js';
+import worker, { toAppRun, localMinute, isRun, fieldShape } from '../worker/garmin.js';
 import {
   compareSets, compareSet, previousSets, feedbackText, suggestIncrease, ghostText, remainingSeconds, formatClock,
   sessionSummary, workingSets,
@@ -812,5 +813,109 @@ test('Notiz → Backup: Zuordnung, Gyms, Einheiten, gültig für Import', () => 
   assert.throws(() => buildBackup(p, { gyms: [{ name: 'H', isHome: true }], exercises: {} }, () => 'x'), /Ohne Zuordnung/);
 });
 
+
+// ---------- Garmin (Lauf Phase 2) ----------
+const gAct = (o = {}) => ({
+  activityId: 123456789, activityName: 'Berlin Laufen', startTimeLocal: '2026-11-13 07:12:33',
+  activityType: { typeKey: 'running' }, distance: 8034.5, duration: 2890.4, averageHR: 148.6, maxHR: 171,
+  averageRunningCadenceInStepsPerMinute: 166.2, ...o,
+});
+
+test('Garmin: Aktivität → App-Lauf', () => {
+  assert.deepStrictEqual(toAppRun(gAct()), {
+    externalId: '123456789', date: '2026-11-13T07:12', distanceKm: 8.03, durationSec: 2890,
+    avgHr: 149, maxHr: 171, cadenceSpm: 166, surface: 'draußen', garminType: 'running',
+  });
+  assert.strictEqual(toAppRun(gAct({ activityType: { typeKey: 'treadmill_running' } })).surface, 'Laufband');
+  assert.strictEqual(toAppRun(gAct({ activityType: { typeKey: 'strength_training' } })), null);
+  assert.strictEqual(toAppRun(gAct({ distance: 0 })), null);
+  assert.strictEqual(toAppRun(gAct({ averageHR: null })).avgHr, null);
+  assert.strictEqual(localMinute('2026-11-13T07:12:33.0'), '2026-11-13T07:12');
+  assert.ok(isRun(gAct({ activityType: { typeKey: 'trail_running' } })));
+});
+
+test('Garmin: /check zeigt nur Feldnamen, keine Werte', () => {
+  const f = fieldShape(gAct());
+  assert.strictEqual(f.activityName, 'string');
+  assert.strictEqual(f.distance, 'number');
+  assert.ok(!JSON.stringify(f).includes('Berlin'));
+});
+
+test('Garmin: Import neu, doppelt, verknüpft', () => {
+  let n = 0;
+  const makeId = () => 'g' + ++n;
+  const manual = makeRun({ id: 'm1', date: '2026-11-13T18:00', distanceKm: 8, durationSec: 2900, kneeDuring: 2, avgHr: 150 }, 'manual');
+  const imp = [
+    { externalId: 'A', date: '2026-11-13T07:12', distanceKm: 8.3, durationSec: 2890, avgHr: 149, maxHr: 171, cadenceSpm: 166, surface: 'draußen' },
+    { externalId: 'B', date: '2026-11-11T07:00', distanceKm: 5, durationSec: 1800, avgHr: null, surface: 'Laufband' },
+    { externalId: 'B', date: '2026-11-11T07:00', distanceKm: 5, durationSec: 1800, surface: 'Laufband' },
+  ];
+  const r = mergeImported([manual], imp, { makeId, typeFor: () => 'kurz', sessionFor: (day) => (day === '2026-11-11' ? 's1' : null) });
+  assert.strictEqual(r.linked.length, 1);
+  assert.strictEqual(r.linked[0].id, 'm1');
+  assert.strictEqual(r.linked[0].externalId, 'A');
+  assert.strictEqual(r.linked[0].avgHr, 150); // Handeintrag gewinnt
+  assert.strictEqual(r.linked[0].maxHr, 171); // fehlende Werte ergänzt
+  assert.strictEqual(r.linked[0].kneeDuring, 2);
+  assert.strictEqual(r.added.length, 1);
+  const b = r.added[0];
+  assert.strictEqual(b.source, 'garmin');
+  assert.strictEqual(b.kneeDuring, null);
+  assert.strictEqual(b.surface, 'Laufband');
+  assert.strictEqual(b.sessionId, 's1');
+  assert.strictEqual(b.runType, 'kurz');
+  // zweiter Abruf: nichts Neues
+  const again = mergeImported([r.linked[0], b], imp, { makeId });
+  assert.strictEqual(again.added.length + again.linked.length, 0);
+});
+
+test('Garmin: keine Verknüpfung bei anderer Distanz oder anderem Tag', () => {
+  const manual = makeRun({ id: 'm1', date: '2026-11-13T18:00', distanceKm: 8, durationSec: 2900, kneeDuring: 2 }, 'manual');
+  const r = mergeImported([manual], [
+    { externalId: 'A', date: '2026-11-13T07:00', distanceKm: 9, durationSec: 3000 },
+    { externalId: 'C', date: '2026-11-12T07:00', distanceKm: 8, durationSec: 2900 },
+  ], { makeId: () => 'x' + Math.random() });
+  assert.strictEqual(r.linked.length, 0);
+  assert.strictEqual(r.added.length, 2);
+});
+
+test('Garmin: Zeitraum und Fehlertexte', () => {
+  assert.strictEqual(sinceDate(null, '2026-12-09'), '2026-11-09');
+  assert.strictEqual(sinceDate('2026-12-08T10:00:00.000Z', '2026-12-09'), '2026-12-06');
+  assert.ok(/erneuern/.test(garminErrorText('garmin_key')));
+  assert.ok(garminErrorText('xyz'));
+});
+
+const wreq = (path, { token = 'T', origin = 'https://kupferpaul.github.io', method = 'GET' } = {}) => new Request('https://w.example' + path, {
+  method, headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(origin ? { Origin: origin } : {}) },
+});
+const wenv = { APP_TOKEN: 'T', GARMIN_API_KEY: 'K', ALLOWED_ORIGIN: 'https://kupferpaul.github.io' };
+
+async function workerTests() {
+  if (typeof Request === 'undefined') { console.log('(Worker-Tests übersprungen: kein fetch in dieser Node-Version)'); return; }
+  const calls = [];
+  const jwt = 'x.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString('base64') + '.y';
+  let keyOk = true;
+  globalThis.fetch = async (url, init) => {
+    calls.push(String(url));
+    if (String(url).includes('/token')) return new Response(keyOk ? jwt : '', { status: keyOk ? 200 : 401 });
+    return new Response(JSON.stringify([gAct(), gAct({ activityId: 2, activityType: { typeKey: 'cycling' } })]), { status: 200 });
+  };
+  const bad = await worker.fetch(wreq('/runs', { token: 'falsch' }), wenv);
+  assert.strictEqual(bad.status, 401);
+  assert.strictEqual((await bad.json()).error, 'app_token');
+  const pre = await worker.fetch(wreq('/runs', { method: 'OPTIONS', token: null }), wenv);
+  assert.strictEqual(pre.headers.get('Access-Control-Allow-Origin'), 'https://kupferpaul.github.io');
+  const evil = await worker.fetch(wreq('/runs', { method: 'OPTIONS', token: null, origin: 'https://evil.example' }), wenv);
+  assert.strictEqual(evil.headers.get('Access-Control-Allow-Origin'), null);
+  const ok = await worker.fetch(wreq('/runs?since=2026-11-01'), wenv);
+  const body = await ok.json();
+  assert.strictEqual(body.runs.length, 1);
+  assert.strictEqual(body.runs[0].externalId, '123456789');
+  assert.ok(calls.some((c) => c.includes('startDate=2026-11-01') && c.includes('activityType=running')));
+  passed++;
+}
+
+await workerTests().catch((e) => { failed++; console.error('✗ Worker\n  ' + e.message); });
 console.log(passed + ' bestanden, ' + failed + ' fehlgeschlagen');
 process.exit(failed ? 1 : 0);
